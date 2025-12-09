@@ -15,8 +15,9 @@ function readWatchlistSymbols() {
     process.exit(1);
   }
   const raw = fs.readFileSync(WATCHLIST_PATH, 'utf-8');
+  // 支持逗号分隔或换行分隔
   return raw
-    .split(/\r?\n/)
+    .split(/[,\r\n]+/)  // 按逗号或换行符分割
     .map((s) => s.trim())
     .filter((s) => s && !s.startsWith('#'));
 }

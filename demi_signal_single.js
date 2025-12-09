@@ -122,7 +122,21 @@ async function getDemiSignalData() {
 
   const timeframes = ['3', '15', '60', '240'];
   const pollIntervalMs = Number(process.env.DEMI_POLL_INTERVAL_MS || 60000); // 默认 60s 一轮
-  console.log(`\n\x1b[36m${workerIdLabel} [POLL] 启动轮询，每轮默认间隔 ${pollIntervalMs} ms 🔁\x1b[0m`);
+
+  // 为不同 timeframe 设置不同的轮询间隔（单位：ms）
+  const timeframePollIntervalMs = {
+    '3': 10000,   // 3m: 每 10 秒轮询一次
+    '15': 30000,  // 15m: 每 30 秒
+    '60': 180000, // 60m: 每 180 秒（3 分钟）
+    '240': 600000 // 240m: 每 600 秒（10 分钟）
+  };
+
+  console.log(`\n\x1b[36m${workerIdLabel} [POLL] 启动轮询，主循环间隔 ${pollIntervalMs} ms 🔁\x1b[0m`);
+  console.log(`\x1b[36m${workerIdLabel} [POLL] Timeframe 轮询间隔配置：\x1b[0m`);
+  console.log(`   \x1b[36m- 3m:  每 ${timeframePollIntervalMs['3'] / 1000}s (${timeframePollIntervalMs['3']}ms)\x1b[0m`);
+  console.log(`   \x1b[36m- 15m: 每 ${timeframePollIntervalMs['15'] / 1000}s (${timeframePollIntervalMs['15']}ms)\x1b[0m`);
+  console.log(`   \x1b[36m- 60m: 每 ${timeframePollIntervalMs['60'] / 1000}s (${timeframePollIntervalMs['60']}ms) - 1h周期\x1b[0m`);
+  console.log(`   \x1b[36m- 240m: 每 ${timeframePollIntervalMs['240'] / 1000}s (${timeframePollIntervalMs['240']}ms) - 4h周期\x1b[0m`);
 
   const upsertSql = `
     INSERT INTO demi_signal (
@@ -188,18 +202,11 @@ async function getDemiSignalData() {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  // 为不同 timeframe 设置不同的轮询间隔（单位：ms）
-  const timeframePollIntervalMs = {
-    '3': 10000,   // 3m: 每 10 秒轮询一次
-    '15': 30000,  // 15m: 每 30 秒
-    '60': 180000, // 60m: 每 180 秒（3 分钟）
-    '240': 600000 // 240m: 每 600 秒（10 分钟）
-  };
+  // 记录每个 symbol+timeframe 的下一次允许轮询时间
+  const nextAllowedAtByKey = new Map();
 
-  // 记录每个 timeframe 的下一次允许轮询时间
-  const nextAllowedAtByTimeframe = new Map();
-  for (const tf of timeframes) {
-    nextAllowedAtByTimeframe.set(tf, 0);
+  function getNextAllowedKey(symbol, timeframe) {
+    return `${symbol}|${timeframe}`;
   }
 
   async function fetchOneSymbolTimeframe(symbol, timeframe) {
@@ -515,18 +522,46 @@ async function getDemiSignalData() {
   try {
     while (true) {
       console.log(`\n\x1b[36m${workerIdLabel} [POLL] ==================== 新一轮轮询开始 ==================== 🔁\x1b[0m`);
+      const nowMs = Date.now();
+      let polledCount = 0; // 统计本轮实际轮询的 symbol+timeframe 数量
+
       for (const symbol of symbols) {
         for (const timeframe of timeframes) {
+          // 检查该 symbol+timeframe 是否到达允许轮询的时间
+          const pollKey = getNextAllowedKey(symbol, timeframe);
+          const nextAllowedAt = nextAllowedAtByKey.get(pollKey) || 0;
+          if (nowMs < nextAllowedAt) {
+            if (DEMI_DEBUG_LOG) {
+              const waitSeconds = Math.ceil((nextAllowedAt - nowMs) / 1000);
+              console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] 跳过 ${symbol} @ ${timeframe}m（还需等待 ${waitSeconds}s）\x1b[0m`);
+            }
+            continue;
+          }
+
           if (DEMI_DEBUG_LOG) {
             console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] --> 开始处理 ${symbol} @ ${timeframe}m\x1b[0m`);
           }
           await fetchOneSymbolTimeframeWithRetry(symbol, timeframe, 3);
+          polledCount++; // 成功轮询一个
           if (DEMI_DEBUG_LOG) {
             console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] <-- 结束处理 ${symbol} @ ${timeframe}m\x1b[0m`);
           }
+
+          // 更新该 symbol+timeframe 的下次允许轮询时间
+          const intervalForTf = timeframePollIntervalMs[timeframe] || pollIntervalMs;
+          nextAllowedAtByKey.set(pollKey, Date.now() + intervalForTf);
+
           await new Promise((r) => setTimeout(r, 500));
         }
       }
+
+      // 输出本轮统计信息
+      if (polledCount === 0) {
+        console.log(`\x1b[33m${workerIdLabel} [POLL] 本轮无任何 timeframe 需要轮询，所有周期均在冷却中 💤\x1b[0m`);
+      } else {
+        console.log(`\x1b[32m${workerIdLabel} [POLL] 本轮完成 ${polledCount} 个 symbol+timeframe 的轮询 ✅\x1b[0m`);
+      }
+
       console.log(`\x1b[36m${workerIdLabel} [POLL] ==================== 本轮轮询结束，等待下一轮 ==================== ⏳\x1b[0m`);
       await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
