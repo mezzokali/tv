@@ -123,6 +123,10 @@ async function getDemiSignalData() {
   const timeframes = ['3', '15', '60', '240'];
   const pollIntervalMs = Number(process.env.DEMI_POLL_INTERVAL_MS || 60000); // 默认 60s 一轮
 
+  // K线请求数量配置（从环境变量读取）
+  const INITIAL_RANGE = Number(process.env.DEMI_INITIAL_RANGE || 100);      // 首次请求，默认100根
+  const INCREMENTAL_RANGE = Number(process.env.DEMI_INCREMENTAL_RANGE || 5); // 增量请求，默认5根
+
   // 为不同 timeframe 设置不同的轮询间隔（单位：ms）
   const timeframePollIntervalMs = {
     '3': 10000,   // 3m: 每 10 秒轮询一次
@@ -132,6 +136,7 @@ async function getDemiSignalData() {
   };
 
   console.log(`\n\x1b[36m${workerIdLabel} [POLL] 启动轮询，主循环间隔 ${pollIntervalMs} ms 🔁\x1b[0m`);
+  console.log(`\x1b[36m${workerIdLabel} [POLL] K线请求配置: 首次=${INITIAL_RANGE}根, 增量=${INCREMENTAL_RANGE}根 📊\x1b[0m`);
   console.log(`\x1b[36m${workerIdLabel} [POLL] Timeframe 轮询间隔配置：\x1b[0m`);
   console.log(`   \x1b[36m- 3m:  每 ${timeframePollIntervalMs['3'] / 1000}s (${timeframePollIntervalMs['3']}ms)\x1b[0m`);
   console.log(`   \x1b[36m- 15m: 每 ${timeframePollIntervalMs['15'] / 1000}s (${timeframePollIntervalMs['15']}ms)\x1b[0m`);
@@ -192,14 +197,15 @@ async function getDemiSignalData() {
     const key = `${symbol}|${timeframe}`;
     let state = fetchStateByKey.get(key);
     if (!state) {
-      state = { failCount: 0, cooldownUntil: 0 };
+      state = {
+        failCount: 0,
+        cooldownUntil: 0,
+        lastSuccessAt: 0,  // 记录上次成功时间
+        consecutiveFailures: 0  // 连续失败次数
+      };
       fetchStateByKey.set(key, state);
     }
     return { key, state };
-  }
-
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   // 记录每个 symbol+timeframe 的下一次允许轮询时间
@@ -215,18 +221,15 @@ async function getDemiSignalData() {
 
     // 冷却期内：直接跳过，只打 INFO 日志
     if (fetchState.cooldownUntil && nowTs < fetchState.cooldownUntil) {
-      console.log(`\x1b[34m${workerIdLabel} [INFO][POLL] 冷却中，跳过: ${symbol} @ ${timeframe}m，冷却结束于 ${new Date(fetchState.cooldownUntil).toISOString()}\x1b[0m`);
+      const remainingSeconds = Math.ceil((fetchState.cooldownUntil - nowTs) / 1000);
+      if (DEMI_DEBUG_LOG || remainingSeconds % 30 === 0) {  // 每30秒打印一次，或开启调试模式时打印
+        console.log(`\x1b[34m${workerIdLabel} [INFO][POLL] 冷却中，跳过: ${symbol} @ ${timeframe}m，剩余 ${remainingSeconds}s\x1b[0m`);
+      }
       return;
     }
 
-    // 根据失败次数决定本次请求前的等待时间（退避）
-    if (fetchState.failCount === 1) {
-      await sleep(5000);
-    } else if (fetchState.failCount === 2) {
-      await sleep(10000);
-    } else if (fetchState.failCount >= 3) {
-      await sleep(30000);
-    }
+    // 优化：移除阻塞式退避，改为跳过策略（不阻塞其他币对）
+    // 失败后的重试由 fetchOneSymbolTimeframeWithRetry 处理
 
     return new Promise((resolve, reject) => {
       console.log(`\n\x1b[36m${workerIdLabel} [POLL] 处理: ${symbol} @ ${timeframe}m ⏱\x1b[0m`);
@@ -250,7 +253,9 @@ async function getDemiSignalData() {
         } catch {}
         // 成功则清零失败计数和冷却
         fetchState.failCount = 0;
+        fetchState.consecutiveFailures = 0;
         fetchState.cooldownUntil = 0;
+        fetchState.lastSuccessAt = Date.now();
         resolve();
       };
       const safeReject = (err) => {
@@ -267,18 +272,20 @@ async function getDemiSignalData() {
 
       // 防御性超时，防止 onUpdate 永远不触发
       const timeoutMs = Number(process.env.DEMI_FETCH_TIMEOUT_MS || 30000);
+      const maxRetries = Number(process.env.DEMI_MAX_RETRIES || 2);
+      const cooldownMinutes = Number(process.env.DEMI_COOLDOWN_MINUTES || 3);
+
       const timer = setTimeout(() => {
         fetchState.failCount += 1;
+        fetchState.consecutiveFailures += 1;
 
-        if (fetchState.failCount === 1) {
-          console.warn(`\x1b[33m${workerIdLabel} [WARN][POLL] 超时 #1：${symbol} @ ${timeframe}m 在 ${timeoutMs}ms 内未收到 onUpdate ⏰\x1b[0m`);
-        } else if (fetchState.failCount === 2) {
-          console.warn(`\x1b[33m${workerIdLabel} [WARN][POLL] 超时 #2：${symbol} @ ${timeframe}m 在 ${timeoutMs}ms 内未收到 onUpdate，将进行第 3 次尝试 ⏰\x1b[0m`);
-        } else if (fetchState.failCount >= 3) {
-          // 第 3 次及以上：进入冷却，仅打印一次 ERROR，并设置 1 分钟冷却
-          fetchState.failCount = 3;
-          fetchState.cooldownUntil = Date.now() + 60 * 1000;
-          console.error(`\x1b[31m${workerIdLabel} [ERROR][POLL] 连续 3 次超时，进入冷却 1 分钟：${symbol} @ ${timeframe}m ❌\x1b[0m`);
+        if (fetchState.consecutiveFailures <= maxRetries) {
+          console.warn(`\x1b[33m${workerIdLabel} [WARN][POLL] 超时 #${fetchState.consecutiveFailures}/${maxRetries}：${symbol} @ ${timeframe}m 在 ${timeoutMs}ms 内未收到 onUpdate ⏰\x1b[0m`);
+        } else {
+          // 超过最大重试次数：进入冷却
+          const cooldownMs = cooldownMinutes * 60 * 1000;
+          fetchState.cooldownUntil = Date.now() + cooldownMs;
+          console.error(`\x1b[31m${workerIdLabel} [ERROR][POLL] 连续 ${maxRetries} 次超时，进入冷却 ${cooldownMinutes} 分钟：${symbol} @ ${timeframe}m ❌\x1b[0m`);
         }
 
         safeReject(new Error('fetchOneSymbolTimeframe timeout'));
@@ -290,38 +297,31 @@ async function getDemiSignalData() {
         safeReject(new Error(err.join(' ')));
       });
 
-      // timeframe 是字符串，例如 "3"，转成分钟数
-      const tfMinutes = Number(timeframe);
-      const tfMs = tfMinutes * 60 * 1000;
-
       const now = Date.now();
 
-      // 使用 FromTo 或 countback 策略：首轮拉300根，后续根据lastOpenTime+OVERLAP_BARS增量拉取
-      let fromToOptions = { timeframe };
+      // 使用 range 参数（验证有效）：首轮和增量使用环境变量配置
+      let marketOptions = { timeframe };
       if (!state) {
-        // 首次：最近300根
-        const countback = 300;
-        const fromTs = now - countback * tfMs;
-        fromToOptions = {
+        // 首次：使用 INITIAL_RANGE（默认100根）
+        marketOptions = {
           timeframe,
-          from: Math.floor(fromTs / 1000),
+          range: INITIAL_RANGE,
           to: Math.floor(now / 1000),
         };
       } else {
-        // 增量：从 lastOpenTime - OVERLAP_BARS * tfMs 开始到现在
-        const fromTs = state.lastOpenTime - OVERLAP_BARS * tfMs;
-        fromToOptions = {
+        // 增量：使用 INCREMENTAL_RANGE（默认5根）
+        marketOptions = {
           timeframe,
-          from: Math.floor(fromTs / 1000),
+          range: INCREMENTAL_RANGE,
           to: Math.floor(now / 1000),
         };
       }
 
       if (DEMI_DEBUG_LOG) {
-        console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] setMarket 参数 => symbol=${symbol}, timeframe=${timeframe}m, from=${fromToOptions.from}, to=${fromToOptions.to}\x1b[0m`);
+        console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] setMarket 参数 => symbol=${symbol}, timeframe=${timeframe}m, range=${marketOptions.range}, to=${marketOptions.to}\x1b[0m`);
       }
 
-      chart.setMarket(symbol, fromToOptions);
+      chart.setMarket(symbol, marketOptions);
 
       const indicator = new chart.Study(indicatorDetails);
 
@@ -494,27 +494,30 @@ async function getDemiSignalData() {
     });
   }
 
-  async function fetchOneSymbolTimeframeWithRetry(symbol, timeframe, maxRetries = 3) {
+  async function fetchOneSymbolTimeframeWithRetry(symbol, timeframe) {
+    const maxRetries = Number(process.env.DEMI_MAX_RETRIES || 2);
     let attempt = 0;
+
     while (attempt < maxRetries) {
       try {
         attempt += 1;
         if (attempt > 1) {
-          console.log(`\x1b[33m${workerIdLabel} [POLL][重试] 第 ${attempt} 次尝试 ${symbol} @ ${timeframe}m ⏱\x1b[0m`);
+          console.log(`\x1b[33m${workerIdLabel} [POLL][重试] 第 ${attempt}/${maxRetries} 次尝试 ${symbol} @ ${timeframe}m ⏱\x1b[0m`);
         }
         await fetchOneSymbolTimeframe(symbol, timeframe);
-        return;
+        return;  // 成功，退出
       } catch (err) {
         const isTimeout = err && err.message === 'fetchOneSymbolTimeframe timeout';
         if (!isTimeout) {
           // 非超时错误，直接抛出
+          console.error(`\x1b[31m${workerIdLabel} [ERROR][POLL] ${symbol} @ ${timeframe}m 发生非超时错误: ${err.message} ❌\x1b[0m`);
           throw err;
         }
         if (attempt >= maxRetries) {
-          console.error(`\x1b[31m${workerIdLabel} [ERROR][POLL] ${symbol} @ ${timeframe}m 连续 ${maxRetries} 次超时，跳过该 timeframe ❌\x1b[0m`);
+          console.error(`\x1b[31m${workerIdLabel} [ERROR][POLL] ${symbol} @ ${timeframe}m 连续 ${maxRetries} 次超时，本轮跳过 ❌\x1b[0m`);
           return;
         }
-        console.error(`\x1b[33m${workerIdLabel} [WARN][POLL] ${symbol} @ ${timeframe}m 超时，第 ${attempt} 次失败，将重试… ⚠️\x1b[0m`);
+        // 继续下一次重试
       }
     }
   }
@@ -541,7 +544,7 @@ async function getDemiSignalData() {
           if (DEMI_DEBUG_LOG) {
             console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] --> 开始处理 ${symbol} @ ${timeframe}m\x1b[0m`);
           }
-          await fetchOneSymbolTimeframeWithRetry(symbol, timeframe, 3);
+          await fetchOneSymbolTimeframeWithRetry(symbol, timeframe);
           polledCount++; // 成功轮询一个
           if (DEMI_DEBUG_LOG) {
             console.log(`\x1b[35m${workerIdLabel} [DEBUG][POLL] <-- 结束处理 ${symbol} @ ${timeframe}m\x1b[0m`);
@@ -551,7 +554,9 @@ async function getDemiSignalData() {
           const intervalForTf = timeframePollIntervalMs[timeframe] || pollIntervalMs;
           nextAllowedAtByKey.set(pollKey, Date.now() + intervalForTf);
 
-          await new Promise((r) => setTimeout(r, 500));
+          // 请求之间的延迟（从环境变量读取，默认 800ms）
+          const requestDelay = Number(process.env.DEMI_REQUEST_DELAY_MS || 800);
+          await new Promise((r) => setTimeout(r, requestDelay));
         }
       }
 
