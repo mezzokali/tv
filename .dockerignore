@@ -1,0 +1,48 @@
+# 依赖目录
+node_modules
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# 环境变量文件（不打包进镜像，使用 docker-compose 传入）
+.env
+.env.local
+.env.*.local
+
+# Git 相关
+.git
+.gitignore
+.gitattributes
+
+# IDE 相关
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# 测试文件
+test_*.js
+*.test.js
+
+# 日志文件
+logs
+*.log
+
+# 操作系统文件
+.DS_Store
+Thumbs.db
+
+# Docker 相关
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# 文档
+README.md
+docs
+
+# 临时文件
+tmp
+temp
+*.tmp
